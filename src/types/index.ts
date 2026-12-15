@@ -138,6 +138,20 @@ export interface TabArchiveResult {
 }
 
 /**
+ * Dump解析バックグラウンドジョブの状態
+ */
+export interface AnalysisJobState {
+  status: 'idle' | 'running' | 'done' | 'error';
+  total: number;
+  current: number;
+  currentTitle: string;
+  analyzedCount: number;
+  failedCount: number;
+  error?: string;
+  updatedAt: number;
+}
+
+/**
  * Background / Offscreen / UI 間のランタイムメッセージ型
  */
 export type RuntimeMessage =

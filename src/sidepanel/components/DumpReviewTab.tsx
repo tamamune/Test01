@@ -14,7 +14,9 @@ import { getAllBookmarkMetas } from '../../lib/db';
 import { sendRuntimeMessage } from '../../lib/runtimeClient';
 import { getSettings } from '../../lib/settings';
 import { deleteBookmarkAndMeta } from '../../lib/tsundoku';
-import type { BookmarkMeta, FolderNode } from '../../types';
+import type { AnalysisJobState, BookmarkMeta, FolderNode } from '../../types';
+
+const ANALYSIS_JOB_KEY = 'analysis_job_state';
 
 interface DumpReviewTabProps {
   onNotify: (type: 'success' | 'error', text: string) => void;
@@ -35,6 +37,7 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
   const [folders, setFolders] = useState<FolderNode[]>([]);
   const [edits, setEdits] = useState<Record<string, EditableProposal>>({});
   const [analyzing, setAnalyzing] = useState(false);
+  const [progressText, setProgressText] = useState<string>('');
   const [bulkApproving, setBulkApproving] = useState(false);
 
   const loadData = async () => {
@@ -68,31 +71,61 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
 
   useEffect(() => {
     void loadData();
+
+    void chrome.storage.local.get(ANALYSIS_JOB_KEY).then((res) => {
+      const job = res[ANALYSIS_JOB_KEY] as AnalysisJobState | undefined;
+      if (job?.status === 'running') {
+        setAnalyzing(true);
+        setProgressText(
+          job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
+        );
+      }
+    });
+
+    const listener = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'local' || !changes[ANALYSIS_JOB_KEY]) return;
+      const job = changes[ANALYSIS_JOB_KEY].newValue as AnalysisJobState | undefined;
+      if (!job) return;
+
+      if (job.status === 'running') {
+        setAnalyzing(true);
+        setProgressText(
+          job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
+        );
+      } else if (job.status === 'done' || job.status === 'error') {
+        setAnalyzing(false);
+        setProgressText('');
+        void loadData();
+        onRefreshBadge();
+        if (job.failedCount > 0 || job.status === 'error') {
+          onNotify(
+            'error',
+            `${job.analyzedCount}件解析、${job.failedCount}件失敗: ${job.error ?? ''}`,
+          );
+        } else {
+          onNotify('success', `Dump内の${job.analyzedCount}件を解析しました。`);
+        }
+      }
+    };
+
+    chrome.storage.onChanged.addListener(listener);
+    return () => {
+      chrome.storage.onChanged.removeListener(listener);
+    };
   }, []);
 
   const handleAnalyzeDump = async () => {
     setAnalyzing(true);
+    setProgressText('開始中...');
     try {
-      const res = await sendRuntimeMessage<{
-        analyzedCount: number;
-        failedCount: number;
-        errors: string[];
-      }>({ type: 'ANALYZE_DUMP' });
-
-      await loadData();
-      onRefreshBadge();
-      if (res.failedCount > 0) {
-        onNotify(
-          'error',
-          `${res.analyzedCount}件解析、${res.failedCount}件失敗: ${res.errors[0] ?? ''}`,
-        );
-      } else {
-        onNotify('success', `Dump内の${res.analyzedCount}件を解析しました。`);
-      }
+      await sendRuntimeMessage<{ started: boolean }>({ type: 'ANALYZE_DUMP' });
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : String(err));
-    } finally {
       setAnalyzing(false);
+      setProgressText('');
+      onNotify('error', err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -185,7 +218,9 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
           ) : (
             <Sparkles className="h-4 w-4" />
           )}
-          {analyzing ? 'Ollamaで解析中...' : 'Dumpを解析'}
+          {analyzing
+            ? `解析中 ${progressText}`
+            : 'Dumpを解析'}
         </button>
 
         <button

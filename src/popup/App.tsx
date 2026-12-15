@@ -51,10 +51,14 @@ export function App() {
   const handleAnalyzeDump = async () => {
     setBusy(true);
     try {
-      const res = await sendRuntimeMessage<{ analyzedCount: number }>({
+      const res = await sendRuntimeMessage<{ started: boolean }>({
         type: 'ANALYZE_DUMP',
       });
-      setMessage(`Dump内の${res.analyzedCount}件を解析しました。`);
+      setMessage(
+        res.started
+          ? 'Dumpの解析をバックグラウンドで開始しました。'
+          : '現在Dumpを解析中です。',
+      );
       await loadStatus();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));

@@ -117,7 +117,15 @@ export async function analyzeSingleBookmark(
 /**
  * Dumpフォルダ内のブックマークを一括解析する
  */
-export async function analyzeDumpFolder(): Promise<{
+export async function analyzeDumpFolder(
+  onProgress?: (info: {
+    current: number;
+    total: number;
+    title: string;
+    analyzedCount: number;
+    failedCount: number;
+  }) => Promise<void> | void,
+): Promise<{
   analyzedCount: number;
   failedCount: number;
   errors: string[];
@@ -137,8 +145,19 @@ export async function analyzeDumpFolder(): Promise<{
   let analyzedCount = 0;
   let failedCount = 0;
   const errors: string[] = [];
+  const total = dumpBookmarks.length;
 
-  for (const node of dumpBookmarks) {
+  for (let i = 0; i < total; i++) {
+    const node = dumpBookmarks[i];
+    if (onProgress) {
+      await onProgress({
+        current: i + 1,
+        total,
+        title: node.title || node.url || '',
+        analyzedCount,
+        failedCount,
+      });
+    }
     try {
       const updated = await analyzeSingleBookmark(node, settings, folders, existingMetas);
       const idx = existingMetas.findIndex((m) => m.bookmarkId === updated.bookmarkId);

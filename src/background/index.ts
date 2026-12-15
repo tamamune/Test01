@@ -10,7 +10,7 @@ import { listOllamaModels } from '../lib/ollama';
 import { getSettings } from '../lib/settings';
 import { createSnapshot, restoreSnapshot } from '../lib/snapshots';
 import { archiveCurrentWindowTabs } from '../lib/tabArchive';
-import type { RuntimeMessage } from '../types';
+import type { AnalysisJobState, RuntimeMessage } from '../types';
 import {
   applyMovedUrl,
   quarantineAllDeadLinks,
@@ -20,6 +20,72 @@ import {
 
 const HEALTH_CHECK_ALARM = 'health-check-alarm';
 const DAILY_SNAPSHOT_ALARM = 'daily-snapshot-alarm';
+const ANALYSIS_JOB_KEY = 'analysis_job_state';
+
+let isAnalyzingDump = false;
+
+async function setAnalysisJobState(state: AnalysisJobState): Promise<void> {
+  await chrome.storage.local.set({ [ANALYSIS_JOB_KEY]: state });
+}
+
+function startDumpAnalysisJob(): boolean {
+  if (isAnalyzingDump) {
+    return false;
+  }
+  isAnalyzingDump = true;
+
+  void (async () => {
+    try {
+      await setAnalysisJobState({
+        status: 'running',
+        total: 0,
+        current: 0,
+        currentTitle: '準備中...',
+        analyzedCount: 0,
+        failedCount: 0,
+        updatedAt: Date.now(),
+      });
+
+      const res = await analyzeDumpFolder(async (info) => {
+        await setAnalysisJobState({
+          status: 'running',
+          total: info.total,
+          current: info.current,
+          currentTitle: info.title,
+          analyzedCount: info.analyzedCount,
+          failedCount: info.failedCount,
+          updatedAt: Date.now(),
+        });
+      });
+
+      await setAnalysisJobState({
+        status: res.failedCount > 0 && res.analyzedCount === 0 ? 'error' : 'done',
+        total: res.analyzedCount + res.failedCount,
+        current: res.analyzedCount + res.failedCount,
+        currentTitle: '',
+        analyzedCount: res.analyzedCount,
+        failedCount: res.failedCount,
+        error: res.errors[0],
+        updatedAt: Date.now(),
+      });
+    } catch (err) {
+      await setAnalysisJobState({
+        status: 'error',
+        total: 0,
+        current: 0,
+        currentTitle: '',
+        analyzedCount: 0,
+        failedCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+        updatedAt: Date.now(),
+      });
+    } finally {
+      isAnalyzingDump = false;
+    }
+  })();
+
+  return true;
+}
 
 /**
  * タブ一括退避中は onCreated での自動解析を一時抑制するフラグ
@@ -102,8 +168,8 @@ chrome.runtime.onMessage.addListener(
       try {
         switch (message.type) {
           case 'ANALYZE_DUMP': {
-            const res = await analyzeDumpFolder();
-            sendResponse({ ok: true, data: res });
+            const started = startDumpAnalysisJob();
+            sendResponse({ ok: true, data: { started } });
             break;
           }
           case 'ANALYZE_SINGLE': {
