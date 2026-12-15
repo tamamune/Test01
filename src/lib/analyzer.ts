@@ -9,11 +9,16 @@ import {
 import { getAllBookmarkMetas, getBookmarkMeta, putBookmarkMeta } from './db';
 import { fetchPageWithStatus } from './fetcher';
 import { extractContentViaOffscreen } from './offscreenClient';
-import { analyzeBookmarkWithOllama } from './ollama';
+import { analyzeBookmarkWithOllama, type OllamaStreamCallbacks } from './ollama';
 import { getSettings } from './settings';
 import { findSimilarBookmarks } from './similarity';
 import { createSnapshot } from './snapshots';
 import { normalizeUrl } from './url';
+
+export interface AnalysisTraceCallbacks extends OllamaStreamCallbacks {
+  onStage?: (stage: string) => void;
+  onLog?: (level: 'info' | 'warn' | 'error', message: string) => void;
+}
 
 /**
  * 単一ブックマークを解析し、IndexedDB に提案結果を保存する
@@ -23,6 +28,7 @@ export async function analyzeSingleBookmark(
   settings: AppSettings,
   folders: FolderNode[],
   existingMetas: BookmarkMeta[],
+  trace?: AnalysisTraceCallbacks,
 ): Promise<BookmarkMeta> {
   const url = node.url ?? '';
   const normalizedUrl = normalizeUrl(url);
@@ -30,7 +36,13 @@ export async function analyzeSingleBookmark(
   const existingTags = existingMeta?.tags ?? [];
 
   // 1. 死活・リダイレクトチェック & HTML取得
+  trace?.onStage?.('ページ取得中');
+  trace?.onLog?.('info', `ページ取得開始: ${url}`);
   const fetchResult = await fetchPageWithStatus(url);
+  trace?.onLog?.(
+    fetchResult.status === 'dead_link' ? 'warn' : 'info',
+    `ページ取得結果: ${fetchResult.status} (HTTP ${fetchResult.httpStatus ?? 'N/A'})`,
+  );
 
   // 2. HTMLが取得できた場合は Offscreen Document で本文抽出
   let extractedTitle = node.title;
@@ -39,6 +51,7 @@ export async function analyzeSingleBookmark(
   let manualReview = false;
 
   if (fetchResult.html) {
+    trace?.onStage?.('本文抽出中');
     const extracted = await extractContentViaOffscreen(
       fetchResult.html,
       fetchResult.redirectUrl || url,
@@ -48,11 +61,17 @@ export async function analyzeSingleBookmark(
     description = extracted.description;
     textContent = extracted.textContent;
     manualReview = extracted.extractionFailed;
+    trace?.onLog?.(
+      manualReview ? 'warn' : 'info',
+      `本文抽出完了: ${textContent.length}文字${manualReview ? '（短いためタイトル推論）' : ''}`,
+    );
   } else {
     manualReview = true;
+    trace?.onLog?.('warn', 'HTML未取得のためタイトル・URLのみで推論します');
   }
 
   // 3. Ollama による一括推論
+  trace?.onStage?.('Ollama推論中');
   const aiResult = await analyzeBookmarkWithOllama({
     endpoint: settings.ollamaEndpoint,
     model: settings.ollamaModel,
@@ -62,7 +81,9 @@ export async function analyzeSingleBookmark(
     description,
     textContent,
     folders,
+    callbacks: trace,
   });
+  trace?.onLog?.('info', `Ollama推論完了: 確信度 ${Math.round(aiResult.confidence * 100)}%`);
 
   // タブ退避時のセッションタグ等があれば保持しつつマージ
   const sessionTags = existingTags.filter((t) => t.startsWith('tab-archive-'));
@@ -125,6 +146,7 @@ export async function analyzeDumpFolder(
     analyzedCount: number;
     failedCount: number;
   }) => Promise<void> | void,
+  trace?: AnalysisTraceCallbacks,
 ): Promise<{
   analyzedCount: number;
   failedCount: number;
@@ -159,7 +181,13 @@ export async function analyzeDumpFolder(
       });
     }
     try {
-      const updated = await analyzeSingleBookmark(node, settings, folders, existingMetas);
+      const updated = await analyzeSingleBookmark(
+        node,
+        settings,
+        folders,
+        existingMetas,
+        trace,
+      );
       const idx = existingMetas.findIndex((m) => m.bookmarkId === updated.bookmarkId);
       if (idx >= 0) {
         existingMetas[idx] = updated;

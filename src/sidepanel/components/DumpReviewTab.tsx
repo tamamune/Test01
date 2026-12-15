@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   FolderPlus,
   Loader2,
   Sparkles,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import { getDumpFolderId, getFolderHierarchy, getQuarantineFolderId } from '../../lib/bookmarks';
@@ -14,7 +17,7 @@ import { getAllBookmarkMetas } from '../../lib/db';
 import { sendRuntimeMessage } from '../../lib/runtimeClient';
 import { getSettings } from '../../lib/settings';
 import { deleteBookmarkAndMeta } from '../../lib/tsundoku';
-import type { AnalysisJobState, BookmarkMeta, FolderNode } from '../../types';
+import type { AnalysisJobState, BookmarkMeta, FolderNode, LlmLiveTrace } from '../../types';
 
 const ANALYSIS_JOB_KEY = 'analysis_job_state';
 
@@ -38,6 +41,9 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
   const [edits, setEdits] = useState<Record<string, EditableProposal>>({});
   const [analyzing, setAnalyzing] = useState(false);
   const [progressText, setProgressText] = useState<string>('');
+  const [trace, setTrace] = useState<LlmLiveTrace | null>(null);
+  const [monitorOpen, setMonitorOpen] = useState(true);
+  const [monitorTab, setMonitorTab] = useState<'stream' | 'prompt' | 'logs'>('stream');
   const [bulkApproving, setBulkApproving] = useState(false);
 
   const loadData = async () => {
@@ -74,8 +80,12 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
 
     void chrome.storage.local.get(ANALYSIS_JOB_KEY).then((res) => {
       const job = res[ANALYSIS_JOB_KEY] as AnalysisJobState | undefined;
+      if (job?.trace) {
+        setTrace(job.trace);
+      }
       if (job?.status === 'running') {
         setAnalyzing(true);
+        setMonitorOpen(true);
         setProgressText(
           job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
         );
@@ -88,10 +98,18 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
     ) => {
       if (areaName !== 'local' || !changes[ANALYSIS_JOB_KEY]) return;
       const job = changes[ANALYSIS_JOB_KEY].newValue as AnalysisJobState | undefined;
-      if (!job) return;
+      if (!job) {
+        setTrace(null);
+        return;
+      }
+
+      if (job.trace) {
+        setTrace(job.trace);
+      }
 
       if (job.status === 'running') {
         setAnalyzing(true);
+        setMonitorOpen(true);
         setProgressText(
           job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
         );
@@ -233,6 +251,143 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
           一括承認 ({items.length})
         </button>
       </div>
+
+      {/* ローカルLLM 通信モニター */}
+      {trace && (
+        <div className="overflow-hidden rounded-lg border border-slate-700 bg-slate-900 text-slate-100">
+          <div className="flex items-center justify-between border-b border-slate-800 px-2.5 py-1.5">
+            <button
+              type="button"
+              onClick={() => setMonitorOpen((v) => !v)}
+              className="flex items-center gap-1.5 text-left text-[11px] font-semibold"
+            >
+              <Terminal className="h-3.5 w-3.5 text-emerald-400" />
+              <span>LLM 通信モニター</span>
+              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-300">
+                {trace.model}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${
+                  analyzing
+                    ? 'bg-emerald-950 text-emerald-300'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {analyzing && (
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                )}
+                {trace.stage}
+              </span>
+              {monitorOpen ? (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+            {!analyzing && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTrace(null);
+                  void chrome.storage.local.remove(ANALYSIS_JOB_KEY);
+                }}
+                className="text-[10px] text-slate-400 hover:text-slate-200"
+              >
+                クリア
+              </button>
+            )}
+          </div>
+
+          {monitorOpen && (
+            <div>
+              <div className="flex border-b border-slate-800 bg-slate-950/60 px-2 pt-1 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setMonitorTab('stream')}
+                  className={`border-b-2 px-2 py-1 font-medium ${
+                    monitorTab === 'stream'
+                      ? 'border-emerald-400 text-emerald-300'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  受信ストリーム
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMonitorTab('prompt')}
+                  className={`border-b-2 px-2 py-1 font-medium ${
+                    monitorTab === 'prompt'
+                      ? 'border-emerald-400 text-emerald-300'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  送信プロンプト
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMonitorTab('logs')}
+                  className={`border-b-2 px-2 py-1 font-medium ${
+                    monitorTab === 'logs'
+                      ? 'border-emerald-400 text-emerald-300'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  実行ログ ({trace.logs.length})
+                </button>
+              </div>
+
+              <div className="max-h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed">
+                {monitorTab === 'stream' && (
+                  <div className="space-y-2 whitespace-pre-wrap break-words">
+                    {trace.thinkingText && (
+                      <div className="rounded border border-slate-700 bg-slate-800/60 p-2 text-slate-400">
+                        <div className="mb-1 text-[10px] font-semibold text-slate-500">
+                          [Thinking]
+                        </div>
+                        {trace.thinkingText}
+                      </div>
+                    )}
+                    {trace.responseText ? (
+                      <div className="text-emerald-300">{trace.responseText}</div>
+                    ) : (
+                      <div className="text-slate-500">
+                        {analyzing ? '応答を待機中...' : '（受信データなし）'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {monitorTab === 'prompt' && (
+                  <pre className="whitespace-pre-wrap break-words text-slate-300">
+                    {trace.promptText || '（まだ送信されていません）'}
+                  </pre>
+                )}
+
+                {monitorTab === 'logs' && (
+                  <ul className="space-y-1">
+                    {trace.logs.map((log, idx) => (
+                      <li key={idx} className="flex gap-2">
+                        <span className="shrink-0 text-slate-500">{log.time}</span>
+                        <span
+                          className={
+                            log.level === 'error'
+                              ? 'text-rose-400'
+                              : log.level === 'warn'
+                                ? 'text-amber-300'
+                                : 'text-slate-200'
+                          }
+                        >
+                          {log.message}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {items.length === 0 ? (
         <div className="rounded-lg border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">

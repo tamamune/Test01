@@ -128,6 +128,95 @@ const RETRY_STAGES: RetryStage[] = [
   { maxBodyChars: 0, maxFolders: 20, maxFolderChars: 500 },
 ];
 
+export interface OllamaStreamCallbacks {
+  onRequestStart?: (info: {
+    model: string;
+    endpoint: string;
+    promptText: string;
+    stageIndex: number;
+    folderCount: number;
+    bodyChars: number;
+    numCtx?: number;
+  }) => void;
+  onRetry?: (reason: string, nextStageIndex: number) => void;
+  onToken?: (delta: { contentDelta?: string; thinkingDelta?: string }) => void;
+}
+
+/**
+ * NDJSON ストリームから Ollama のチャット応答テキストを逐次読み取る
+ */
+async function readOllamaChatStream(
+  response: Response,
+  onToken?: OllamaStreamCallbacks['onToken'],
+): Promise<string> {
+  if (!response.body) {
+    const data = (await response.json()) as {
+      message?: { content?: string; thinking?: string };
+    };
+    if (data.message?.thinking) {
+      onToken?.({ thinkingDelta: data.message.thinking });
+    }
+    if (data.message?.content) {
+      onToken?.({ contentDelta: data.message.content });
+    }
+    return data.message?.content ?? '';
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let fullContent = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const chunk = JSON.parse(trimmed) as {
+          message?: { content?: string; thinking?: string };
+        };
+        const contentDelta = chunk.message?.content;
+        const thinkingDelta = chunk.message?.thinking;
+        if (contentDelta) {
+          fullContent += contentDelta;
+        }
+        if (contentDelta || thinkingDelta) {
+          onToken?.({ contentDelta, thinkingDelta });
+        }
+      } catch {
+        // 不完全なJSON行は無視
+      }
+    }
+  }
+
+  if (buffer.trim()) {
+    try {
+      const chunk = JSON.parse(buffer.trim()) as {
+        message?: { content?: string; thinking?: string };
+      };
+      const contentDelta = chunk.message?.content;
+      const thinkingDelta = chunk.message?.thinking;
+      if (contentDelta) {
+        fullContent += contentDelta;
+      }
+      if (contentDelta || thinkingDelta) {
+        onToken?.({ contentDelta, thinkingDelta });
+      }
+    } catch {
+      // 無視
+    }
+  }
+
+  return fullContent;
+}
+
 /**
  * Ollama `/api/chat` (Structured Outputs) を用いて1リクエストでブックマーク解析を実行する
  * コンテキスト長超過エラー時は段階的にプロンプトを短縮してリトライする
@@ -141,6 +230,7 @@ export async function analyzeBookmarkWithOllama(params: {
   description: string;
   textContent: string;
   folders: FolderNode[];
+  callbacks?: OllamaStreamCallbacks;
 }): Promise<OllamaAnalysisResult> {
   const baseUrl = params.endpoint.replace(/\/+$/, '');
   const queryText = `${params.originalTitle} ${params.extractedTitle} ${params.description} ${params.url}`;
@@ -152,7 +242,8 @@ export async function analyzeBookmarkWithOllama(params: {
 
   let lastError: Error | null = null;
 
-  for (const stage of RETRY_STAGES) {
+  for (let i = 0; i < RETRY_STAGES.length; i++) {
+    const stage = RETRY_STAGES[i];
     const selectedFolders = selectRelevantFolders(
       params.folders,
       queryText,
@@ -182,9 +273,19 @@ export async function analyzeBookmarkWithOllama(params: {
       .filter(Boolean)
       .join('\n');
 
+    params.callbacks?.onRequestStart?.({
+      model: params.model,
+      endpoint: baseUrl,
+      promptText: `[System]\n${systemPrompt}\n\n[User]\n${userPrompt}`,
+      stageIndex: i + 1,
+      folderCount: selectedFolders.length,
+      bodyChars: bodySnippet.length,
+      numCtx: stage.numCtx,
+    });
+
     const payload: Record<string, unknown> = {
       model: params.model,
-      stream: false,
+      stream: true,
       format: ANALYSIS_JSON_SCHEMA,
       messages: [
         { role: 'system', content: systemPrompt },
@@ -209,16 +310,17 @@ export async function analyzeBookmarkWithOllama(params: {
       lastError = new Error(
         `Ollama APIエラー (HTTP ${response.status}): ${errText || response.statusText}`,
       );
-      if (isContextError) {
+      if (isContextError && i + 1 < RETRY_STAGES.length) {
+        params.callbacks?.onRetry?.(
+          'コンテキスト長超過のためプロンプトを短縮して再試行します',
+          i + 2,
+        );
         continue;
       }
       throw lastError;
     }
 
-    const data = (await response.json()) as {
-      message?: { content?: string };
-    };
-    const content = data.message?.content;
+    const content = await readOllamaChatStream(response, params.callbacks?.onToken);
     if (!content) {
       throw new Error('Ollamaからの応答が空でした。');
     }

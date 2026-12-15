@@ -138,6 +138,28 @@ export interface TabArchiveResult {
 }
 
 /**
+ * LLM通信モニターのログエントリ
+ */
+export interface LlmLogEntry {
+  time: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+}
+
+/**
+ * LLMとのリアルタイムやり取り状態
+ */
+export interface LlmLiveTrace {
+  model: string;
+  endpoint: string;
+  stage: string;
+  promptText: string;
+  thinkingText: string;
+  responseText: string;
+  logs: LlmLogEntry[];
+}
+
+/**
  * Dump解析バックグラウンドジョブの状態
  */
 export interface AnalysisJobState {
@@ -149,6 +171,7 @@ export interface AnalysisJobState {
   failedCount: number;
   error?: string;
   updatedAt: number;
+  trace?: LlmLiveTrace;
 }
 
 /**

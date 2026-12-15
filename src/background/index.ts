@@ -10,7 +10,7 @@ import { listOllamaModels } from '../lib/ollama';
 import { getSettings } from '../lib/settings';
 import { createSnapshot, restoreSnapshot } from '../lib/snapshots';
 import { archiveCurrentWindowTabs } from '../lib/tabArchive';
-import type { AnalysisJobState, RuntimeMessage } from '../types';
+import type { AnalysisJobState, LlmLiveTrace, RuntimeMessage } from '../types';
 import {
   applyMovedUrl,
   quarantineAllDeadLinks,
@@ -28,6 +28,12 @@ async function setAnalysisJobState(state: AnalysisJobState): Promise<void> {
   await chrome.storage.local.set({ [ANALYSIS_JOB_KEY]: state });
 }
 
+function formatLogTime(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
 function startDumpAnalysisJob(): boolean {
   if (isAnalyzingDump) {
     return false;
@@ -35,30 +41,135 @@ function startDumpAnalysisJob(): boolean {
   isAnalyzingDump = true;
 
   void (async () => {
-    try {
-      await setAnalysisJobState({
-        status: 'running',
-        total: 0,
-        current: 0,
-        currentTitle: '準備中...',
-        analyzedCount: 0,
-        failedCount: 0,
+    const settings = await getSettings();
+    const trace: LlmLiveTrace = {
+      model: settings.ollamaModel,
+      endpoint: settings.ollamaEndpoint,
+      stage: '準備中',
+      promptText: '',
+      thinkingText: '',
+      responseText: '',
+      logs: [{ time: formatLogTime(), level: 'info', message: 'Dump解析ジョブを開始しました' }],
+    };
+
+    let currentJob: AnalysisJobState = {
+      status: 'running',
+      total: 0,
+      current: 0,
+      currentTitle: '準備中...',
+      analyzedCount: 0,
+      failedCount: 0,
+      updatedAt: Date.now(),
+      trace,
+    };
+
+    let lastFlushAt = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushState = async (immediate = false) => {
+      currentJob = {
+        ...currentJob,
         updatedAt: Date.now(),
-      });
+        trace: {
+          ...trace,
+          logs: [...trace.logs],
+        },
+      };
 
-      const res = await analyzeDumpFolder(async (info) => {
-        await setAnalysisJobState({
-          status: 'running',
-          total: info.total,
-          current: info.current,
-          currentTitle: info.title,
-          analyzedCount: info.analyzedCount,
-          failedCount: info.failedCount,
-          updatedAt: Date.now(),
-        });
-      });
+      if (immediate) {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        lastFlushAt = Date.now();
+        await setAnalysisJobState(currentJob);
+        return;
+      }
 
-      await setAnalysisJobState({
+      const elapsed = Date.now() - lastFlushAt;
+      if (elapsed >= 180) {
+        lastFlushAt = Date.now();
+        await setAnalysisJobState(currentJob);
+      } else if (!flushTimer) {
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          lastFlushAt = Date.now();
+          void setAnalysisJobState({
+            ...currentJob,
+            updatedAt: Date.now(),
+            trace: {
+              ...trace,
+              logs: [...trace.logs],
+            },
+          });
+        }, 180 - elapsed);
+      }
+    };
+
+    const pushLog = (level: 'info' | 'warn' | 'error', message: string) => {
+      trace.logs.push({ time: formatLogTime(), level, message });
+      if (trace.logs.length > 50) {
+        trace.logs.shift();
+      }
+    };
+
+    try {
+      await flushState(true);
+
+      const res = await analyzeDumpFolder(
+        async (info) => {
+          currentJob.total = info.total;
+          currentJob.current = info.current;
+          currentJob.currentTitle = info.title;
+          currentJob.analyzedCount = info.analyzedCount;
+          currentJob.failedCount = info.failedCount;
+          pushLog('info', `[${info.current}/${info.total}] 解析開始: ${info.title}`);
+          await flushState(true);
+        },
+        {
+          onStage: (stage) => {
+            trace.stage = stage;
+            void flushState(true);
+          },
+          onLog: (level, message) => {
+            pushLog(level, message);
+            void flushState(false);
+          },
+          onRequestStart: (info) => {
+            trace.model = info.model;
+            trace.endpoint = info.endpoint;
+            trace.promptText = info.promptText;
+            trace.thinkingText = '';
+            trace.responseText = '';
+            pushLog(
+              'info',
+              `Ollama送信 (試行${info.stageIndex}: フォルダ${info.folderCount}件, 本文${info.bodyChars}字${info.numCtx ? `, num_ctx=${info.numCtx}` : ''})`,
+            );
+            void flushState(true);
+          },
+          onRetry: (reason, nextStageIndex) => {
+            pushLog('warn', `${reason} (次の試行: ${nextStageIndex})`);
+            void flushState(true);
+          },
+          onToken: (delta) => {
+            if (delta.thinkingDelta) {
+              trace.thinkingText += delta.thinkingDelta;
+            }
+            if (delta.contentDelta) {
+              trace.responseText += delta.contentDelta;
+            }
+            void flushState(false);
+          },
+        },
+      );
+
+      trace.stage = res.failedCount > 0 && res.analyzedCount === 0 ? 'エラー' : '完了';
+      pushLog(
+        res.failedCount > 0 ? 'warn' : 'info',
+        `全処理完了（成功: ${res.analyzedCount}件, 失敗: ${res.failedCount}件）`,
+      );
+
+      currentJob = {
         status: res.failedCount > 0 && res.analyzedCount === 0 ? 'error' : 'done',
         total: res.analyzedCount + res.failedCount,
         current: res.analyzedCount + res.failedCount,
@@ -67,18 +178,25 @@ function startDumpAnalysisJob(): boolean {
         failedCount: res.failedCount,
         error: res.errors[0],
         updatedAt: Date.now(),
-      });
+        trace,
+      };
+      await flushState(true);
     } catch (err) {
-      await setAnalysisJobState({
+      const msg = err instanceof Error ? err.message : String(err);
+      trace.stage = 'エラー';
+      pushLog('error', msg);
+      currentJob = {
         status: 'error',
-        total: 0,
-        current: 0,
+        total: currentJob.total,
+        current: currentJob.current,
         currentTitle: '',
-        analyzedCount: 0,
-        failedCount: 0,
-        error: err instanceof Error ? err.message : String(err),
+        analyzedCount: currentJob.analyzedCount,
+        failedCount: currentJob.failedCount,
+        error: msg,
         updatedAt: Date.now(),
-      });
+        trace,
+      };
+      await flushState(true);
     } finally {
       isAnalyzingDump = false;
     }
