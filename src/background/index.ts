@@ -23,6 +23,7 @@ const DAILY_SNAPSHOT_ALARM = 'daily-snapshot-alarm';
 const ANALYSIS_JOB_KEY = 'analysis_job_state';
 
 let isAnalyzingDump = false;
+let currentAbortController: AbortController | null = null;
 
 async function setAnalysisJobState(state: AnalysisJobState): Promise<void> {
   await chrome.storage.local.set({ [ANALYSIS_JOB_KEY]: state });
@@ -39,6 +40,8 @@ function startDumpAnalysisJob(): boolean {
     return false;
   }
   isAnalyzingDump = true;
+  currentAbortController = new AbortController();
+  const signal = currentAbortController.signal;
 
   void (async () => {
     const settings = await getSettings();
@@ -161,6 +164,7 @@ function startDumpAnalysisJob(): boolean {
             void flushState(false);
           },
         },
+        signal,
       );
 
       trace.stage = res.failedCount > 0 && res.analyzedCount === 0 ? 'エラー' : '完了';
@@ -182,27 +186,89 @@ function startDumpAnalysisJob(): boolean {
       };
       await flushState(true);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      trace.stage = 'エラー';
-      pushLog('error', msg);
+      const isAborted = err instanceof DOMException && err.name === 'AbortError';
+      const msg = isAborted
+        ? 'ユーザーにより解析を中断しました'
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      trace.stage = isAborted ? '中断' : 'エラー';
+      pushLog(isAborted ? 'warn' : 'error', msg);
       currentJob = {
-        status: 'error',
+        status: isAborted ? 'idle' : 'error',
         total: currentJob.total,
         current: currentJob.current,
         currentTitle: '',
         analyzedCount: currentJob.analyzedCount,
         failedCount: currentJob.failedCount,
-        error: msg,
+        error: isAborted ? undefined : msg,
         updatedAt: Date.now(),
         trace,
       };
       await flushState(true);
     } finally {
+      currentAbortController = null;
       isAnalyzingDump = false;
     }
   })();
 
   return true;
+}
+
+async function cancelDumpAnalysisJob(): Promise<void> {
+  currentAbortController?.abort();
+  currentAbortController = null;
+  isAnalyzingDump = false;
+
+  const res = await chrome.storage.local.get(ANALYSIS_JOB_KEY);
+  const prev = res[ANALYSIS_JOB_KEY] as AnalysisJobState | undefined;
+  const next: AnalysisJobState = {
+    status: 'idle',
+    total: prev?.total ?? 0,
+    current: prev?.current ?? 0,
+    currentTitle: '',
+    analyzedCount: prev?.analyzedCount ?? 0,
+    failedCount: prev?.failedCount ?? 0,
+    updatedAt: Date.now(),
+    trace: prev?.trace
+      ? {
+          ...prev.trace,
+          stage: '中断',
+          logs: [
+            ...prev.trace.logs,
+            {
+              time: formatLogTime(),
+              level: 'warn' as const,
+              message: 'ユーザーにより解析を中断しました',
+            },
+          ].slice(-50),
+        }
+      : undefined,
+  };
+  await setAnalysisJobState(next);
+}
+
+async function getSyncedAnalysisJobState(): Promise<AnalysisJobState | null> {
+  const res = await chrome.storage.local.get(ANALYSIS_JOB_KEY);
+  const job = (res[ANALYSIS_JOB_KEY] as AnalysisJobState | undefined) ?? null;
+  if (job && job.status === 'running' && !isAnalyzingDump) {
+    // Service Worker 再起動等で途切れたゴースト状態を自動修復
+    const repaired: AnalysisJobState = {
+      ...job,
+      status: 'idle',
+      currentTitle: '',
+      updatedAt: Date.now(),
+      trace: job.trace
+        ? {
+            ...job.trace,
+            stage: '中断済',
+          }
+        : undefined,
+    };
+    await setAnalysisJobState(repaired);
+    return repaired;
+  }
+  return job;
 }
 
 /**
@@ -288,6 +354,16 @@ chrome.runtime.onMessage.addListener(
           case 'ANALYZE_DUMP': {
             const started = startDumpAnalysisJob();
             sendResponse({ ok: true, data: { started } });
+            break;
+          }
+          case 'CANCEL_ANALYZE_DUMP': {
+            await cancelDumpAnalysisJob();
+            sendResponse({ ok: true });
+            break;
+          }
+          case 'GET_ANALYSIS_JOB': {
+            const job = await getSyncedAnalysisJobState();
+            sendResponse({ ok: true, data: job });
             break;
           }
           case 'ANALYZE_SINGLE': {

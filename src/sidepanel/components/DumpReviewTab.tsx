@@ -9,6 +9,7 @@ import {
   FolderPlus,
   Loader2,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -78,19 +79,23 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
   useEffect(() => {
     void loadData();
 
-    void chrome.storage.local.get(ANALYSIS_JOB_KEY).then((res) => {
-      const job = res[ANALYSIS_JOB_KEY] as AnalysisJobState | undefined;
-      if (job?.trace) {
-        setTrace(job.trace);
-      }
-      if (job?.status === 'running') {
-        setAnalyzing(true);
-        setMonitorOpen(true);
-        setProgressText(
-          job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
-        );
-      }
-    });
+    void sendRuntimeMessage<AnalysisJobState | null>({ type: 'GET_ANALYSIS_JOB' })
+      .then((job) => {
+        if (job?.trace) {
+          setTrace(job.trace);
+        }
+        if (job?.status === 'running') {
+          setAnalyzing(true);
+          setMonitorOpen(true);
+          setProgressText(
+            job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
+          );
+        } else {
+          setAnalyzing(false);
+          setProgressText('');
+        }
+      })
+      .catch(() => undefined);
 
     const listener = (
       changes: Record<string, chrome.storage.StorageChange>,
@@ -113,6 +118,9 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
         setProgressText(
           job.total > 0 ? `(${job.current}/${job.total}) ${job.currentTitle}` : '準備中...',
         );
+      } else if (job.status === 'idle') {
+        setAnalyzing(false);
+        setProgressText('');
       } else if (job.status === 'done' || job.status === 'error') {
         setAnalyzing(false);
         setProgressText('');
@@ -143,6 +151,17 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
     } catch (err) {
       setAnalyzing(false);
       setProgressText('');
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelAnalyze = async () => {
+    try {
+      await sendRuntimeMessage({ type: 'CANCEL_ANALYZE_DUMP' });
+      setAnalyzing(false);
+      setProgressText('');
+      onNotify('success', '解析を中断しました。');
+    } catch (err) {
       onNotify('error', err instanceof Error ? err.message : String(err));
     }
   };
@@ -229,23 +248,34 @@ export function DumpReviewTab({ onNotify, onRefreshBadge }: DumpReviewTabProps) 
           type="button"
           disabled={analyzing}
           onClick={() => void handleAnalyzeDump()}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
           {analyzing ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
           ) : (
-            <Sparkles className="h-4 w-4" />
+            <Sparkles className="h-4 w-4 shrink-0" />
           )}
-          {analyzing
-            ? `解析中 ${progressText}`
-            : 'Dumpを解析'}
+          <span className="truncate">
+            {analyzing ? `解析中 ${progressText}` : 'Dumpを解析'}
+          </span>
         </button>
+
+        {analyzing && (
+          <button
+            type="button"
+            onClick={() => void handleCancelAnalyze()}
+            className="flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-2 text-xs font-semibold text-white hover:bg-rose-700"
+          >
+            <Square className="h-3.5 w-3.5 fill-current" />
+            中断
+          </button>
+        )}
 
         <button
           type="button"
           disabled={bulkApproving || items.length === 0}
           onClick={() => void handleBulkApprove()}
-          className="flex items-center gap-1 rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"
+          className="flex shrink-0 items-center gap-1 rounded-lg border border-emerald-600 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"
         >
           <CheckCheck className="h-4 w-4" />
           一括承認 ({items.length})

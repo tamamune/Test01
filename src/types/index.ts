@@ -180,6 +180,8 @@ export interface AnalysisJobState {
 export type RuntimeMessage =
   | { type: 'EXTRACT_HTML'; html: string; url: string; maxChars: number }
   | { type: 'ANALYZE_DUMP' }
+  | { type: 'CANCEL_ANALYZE_DUMP' }
+  | { type: 'GET_ANALYSIS_JOB' }
   | { type: 'ANALYZE_SINGLE'; bookmarkId: string }
   | {
       type: 'APPROVE_PROPOSAL';

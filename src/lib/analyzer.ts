@@ -29,7 +29,11 @@ export async function analyzeSingleBookmark(
   folders: FolderNode[],
   existingMetas: BookmarkMeta[],
   trace?: AnalysisTraceCallbacks,
+  signal?: AbortSignal,
 ): Promise<BookmarkMeta> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
   const url = node.url ?? '';
   const normalizedUrl = normalizeUrl(url);
   const existingMeta = await getBookmarkMeta(node.id);
@@ -82,6 +86,7 @@ export async function analyzeSingleBookmark(
     textContent,
     folders,
     callbacks: trace,
+    signal,
   });
   trace?.onLog?.('info', `Ollama推論完了: 確信度 ${Math.round(aiResult.confidence * 100)}%`);
 
@@ -147,6 +152,7 @@ export async function analyzeDumpFolder(
     failedCount: number;
   }) => Promise<void> | void,
   trace?: AnalysisTraceCallbacks,
+  signal?: AbortSignal,
 ): Promise<{
   analyzedCount: number;
   failedCount: number;
@@ -170,6 +176,9 @@ export async function analyzeDumpFolder(
   const total = dumpBookmarks.length;
 
   for (let i = 0; i < total; i++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const node = dumpBookmarks[i];
     if (onProgress) {
       await onProgress({
@@ -187,6 +196,7 @@ export async function analyzeDumpFolder(
         folders,
         existingMetas,
         trace,
+        signal,
       );
       const idx = existingMetas.findIndex((m) => m.bookmarkId === updated.bookmarkId);
       if (idx >= 0) {

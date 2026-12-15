@@ -148,6 +148,7 @@ export interface OllamaStreamCallbacks {
 async function readOllamaChatStream(
   response: Response,
   onToken?: OllamaStreamCallbacks['onToken'],
+  signal?: AbortSignal,
 ): Promise<string> {
   if (!response.body) {
     const data = (await response.json()) as {
@@ -168,6 +169,10 @@ async function readOllamaChatStream(
   let fullContent = '';
 
   while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => undefined);
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const { done, value } = await reader.read();
     if (done) break;
 
@@ -231,6 +236,7 @@ export async function analyzeBookmarkWithOllama(params: {
   textContent: string;
   folders: FolderNode[];
   callbacks?: OllamaStreamCallbacks;
+  signal?: AbortSignal;
 }): Promise<OllamaAnalysisResult> {
   const baseUrl = params.endpoint.replace(/\/+$/, '');
   const queryText = `${params.originalTitle} ${params.extractedTitle} ${params.description} ${params.url}`;
@@ -297,35 +303,52 @@ export async function analyzeBookmarkWithOllama(params: {
       payload.options = { num_ctx: stage.numCtx };
     }
 
-    const response = await fetch(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    if (params.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      const isContextError =
-        response.status === 400 && errText.toLowerCase().includes('context length');
-      lastError = new Error(
-        `Ollama APIエラー (HTTP ${response.status}): ${errText || response.statusText}`,
-      );
-      if (isContextError && i + 1 < RETRY_STAGES.length) {
-        params.callbacks?.onRetry?.(
-          'コンテキスト長超過のためプロンプトを短縮して再試行します',
-          i + 2,
+    // リクエスト単位のタイムアウト（120秒）と外部中断シグナルを統合
+    const requestController = new AbortController();
+    const timeoutId = setTimeout(() => requestController.abort(), 120_000);
+    const onExternalAbort = () => requestController.abort();
+    params.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: requestController.signal,
+      });
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        const isContextError =
+          response.status === 400 && errText.toLowerCase().includes('context length');
+        lastError = new Error(
+          `Ollama APIエラー (HTTP ${response.status}): ${errText || response.statusText}`,
         );
-        continue;
+        if (isContextError && i + 1 < RETRY_STAGES.length) {
+          params.callbacks?.onRetry?.(
+            'コンテキスト長超過のためプロンプトを短縮して再試行します',
+            i + 2,
+          );
+          continue;
+        }
+        throw lastError;
       }
-      throw lastError;
-    }
 
-    const content = await readOllamaChatStream(response, params.callbacks?.onToken);
-    if (!content) {
-      throw new Error('Ollamaからの応答が空でした。');
-    }
+      const content = await readOllamaChatStream(
+        response,
+        params.callbacks?.onToken,
+        requestController.signal,
+      );
+      if (!content) {
+        throw new Error('Ollamaからの応答が空でした。');
+      }
 
-    const parsed = JSON.parse(content) as Partial<OllamaAnalysisResult>;
+      const parsed = JSON.parse(content) as Partial<OllamaAnalysisResult>;
     const validFolderIds = new Set(params.folders.map((f) => f.id));
 
     const targetFolderId =
@@ -348,17 +371,21 @@ export async function analyzeBookmarkWithOllama(params: {
       typeof parsed.confidence === 'number' ? parsed.confidence : 0.5;
     const confidence = Math.max(0, Math.min(1, rawConfidence));
 
-    return {
-      targetFolderId,
-      suggestedNewFolderPath: targetFolderId
-        ? null
-        : parsed.suggestedNewFolderPath?.trim() || null,
-      cleanedTitle: parsed.cleanedTitle?.trim() || params.originalTitle,
-      summary,
-      tags,
-      confidence,
-      reason: parsed.reason?.trim() || 'ページ内容とタイトルに基づいて分類しました。',
-    };
+      return {
+        targetFolderId,
+        suggestedNewFolderPath: targetFolderId
+          ? null
+          : parsed.suggestedNewFolderPath?.trim() || null,
+        cleanedTitle: parsed.cleanedTitle?.trim() || params.originalTitle,
+        summary,
+        tags,
+        confidence,
+        reason: parsed.reason?.trim() || 'ページ内容とタイトルに基づいて分類しました。',
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      params.signal?.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   throw lastError ?? new Error('Ollama API呼び出しに失敗しました。');
