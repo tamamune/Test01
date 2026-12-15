@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "AI Smart Bookmark & Tab Manager",
+  "version": "1.0.0",
+  "description": "ローカルLLM（Ollama）でDumpブックマークを自動要約・タグ付け・フォルダ提案し、積読・リンク切れ・タブ退避を管理する拡張機能",
+  "permissions": [
+    "bookmarks",
+    "storage",
+    "alarms",
+    "history",
+    "tabs",
+    "sidePanel",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://localhost:11434/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI Smart Bookmark Manager"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
